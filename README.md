@@ -64,6 +64,7 @@ Each entry in `kettles` becomes one accessory in HomeKit.
 | `url` | yes | Base URL of the kettle. No trailing slash. |
 | `minTemp` | no | Minimum target temp in °C (default: 40) |
 | `maxTemp` | no | Maximum target temp in °C (default: 100) |
+| `celsiusAsFahrenheit` | no | Use this if your iPhone is set to °F but you want to set the kettle in °C. The Home app shows every accessory in the iPhone's unit, so without this option the only way to see °C is to switch the whole phone. With it on, the Home app shows the kettle's °C numbers under a °F label: 90 in the Home app heats to 90 °C, and the slider runs `minTemp` to `maxTemp` in whole degrees (fractional limits round inward, and `minTemp` is raised to at least 32). The accessory also reports °F as its display unit, so apps such as Eve label the numbers the same way. HomeKit stores the target on a shifted scale (roughly 4.4 to 37.8 °C for the default 40 to 100, never below 0 °C) and the current temperature on the same scale, so saved scenes, temperature-triggered automations and controllers that display °C won't match the kettle's real temperature. Leave it off if your iPhone uses °C (default: `false`) |
 | `pollIntervalHeating` | no | Temperature polling interval while heating, in milliseconds (default: 10000 / 10 seconds) |
 | `pollIntervalIdle` | no | Temperature polling interval while idle, in milliseconds (default: 1800000 / 30 minutes) |
 | `syncTime` | no | Set the kettle clock to the host system's local time when Homebridge starts and once per day (default: `false`) |

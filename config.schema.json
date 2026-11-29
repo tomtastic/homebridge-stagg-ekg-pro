@@ -48,6 +48,12 @@
               "minimum": 0,
               "maximum": 100
             },
+            "celsiusAsFahrenheit": {
+              "type": "boolean",
+              "title": "Show \u00b0C on Devices Set to \u00b0F",
+              "description": "Setting 90 in the Home app heats to 90 \u00b0C. Scenes, automations and apps that show \u00b0C will see different numbers. Leave off if your iPhone uses \u00b0C.",
+              "default": false
+            },
             "pollIntervalHeating": {
               "type": "number",
               "title": "Heating Poll Interval (ms)",
