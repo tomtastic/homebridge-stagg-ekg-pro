@@ -204,7 +204,10 @@ class StaggEKGProWifiHandler {
                     log.info(`Kettle target temp unavailable, is the kettle off its base or unreachable?`);
                     throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
                 }
-                return targetEcho.resolve(targetC);
+                // The kettle can hold a setpoint outside the slider range (set at the
+                // dial, or before minTemp/maxTemp changed). Report the nearest end so
+                // HAP does not log an illegal value on every read.
+                return Math.min(Math.max(targetEcho.resolve(targetC), minTemp), maxTemp);
             })
             .onSet(async (value) => {
                 try {

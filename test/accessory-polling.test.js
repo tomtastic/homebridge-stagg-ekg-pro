@@ -467,3 +467,18 @@ test('an unreachable kettle is retried and reported once per streak', async () =
     restoreGlobals()
   }
 })
+
+test('a kettle setpoint outside the slider range is reported at the nearest end', async () => {
+  try {
+    const { thermostat } = await startKettle({ minTemp: 40, maxTemp: 90 }, { tempPayload: KETTLE_TARGET_199F })
+    assert.equal(await thermostat.handler('TargetTemperature').getHandler(), 90)
+  } finally {
+    restoreGlobals()
+  }
+  try {
+    const { thermostat } = await startKettle({ minTemp: 95, maxTemp: 100 }, { tempPayload: KETTLE_TARGET_199F })
+    assert.equal(await thermostat.handler('TargetTemperature').getHandler(), 95)
+  } finally {
+    restoreGlobals()
+  }
+})
