@@ -4,6 +4,7 @@ const { version } = require('./package.json')
 const StaggEKGProClient = require('./lib/stagg-ekg-pro-client')
 const { getPollIntervals, startTempPolling } = require('./lib/temperature-polling')
 const { TargetTemperatureEcho } = require('./lib/target-temperature-echo')
+const { createDisplayMapping, rescaleCached, DEFAULT_RANGE } = require('./lib/display-mapping')
 
 module.exports = (api) => {
     api.registerPlatform('homebridge-stagg-ekg-pro', 'StaggKettle', StaggKettlePlatform);
@@ -74,8 +75,20 @@ class StaggEKGProWifiHandler {
     constructor(log, config, accessory, Service, Characteristic, HapStatusError, HAPStatus) {
         const timeZone = resolveTimeZone(log, config);
         const client = new StaggEKGProClient(config.url, { timeZone });
-        const minTemp = typeof config.minTemp === 'number' ? config.minTemp : 40;
-        const maxTemp = typeof config.maxTemp === 'number' ? config.maxTemp : 100;
+        const display = createDisplayMapping(config.celsiusAsFahrenheit === true);
+        const configuredMin = typeof config.minTemp === 'number' ? config.minTemp : DEFAULT_RANGE.min;
+        const configuredMax = typeof config.maxTemp === 'number' ? config.maxTemp : DEFAULT_RANGE.max;
+        let range = display.targetRange(configuredMin, configuredMax);
+        if (!range) {
+            const rounded = display.roundRange(configuredMin, configuredMax);
+            const detail = display.enabled
+                ? `minTemp ${configuredMin} and maxTemp ${configuredMax} become ${rounded.min} and ${rounded.max} `
+                    + `after rounding to whole degrees (minimum 32 with celsiusAsFahrenheit), so minTemp is above maxTemp`
+                : `minTemp (${configuredMin}) is above maxTemp (${configuredMax})`;
+            log.warn(`${config.name || 'Kettle'}: ${detail}; using ${DEFAULT_RANGE.min} to ${DEFAULT_RANGE.max}.`);
+            range = DEFAULT_RANGE;
+        }
+        const { min: minTemp, max: maxTemp } = range;
 
         let initialClockSync;
         if (config.syncTime === true) {
@@ -196,19 +209,39 @@ class StaggEKGProWifiHandler {
                 return isHeating;
             });
 
-        service.getCharacteristic(Characteristic.TargetTemperature)
-            .setProps({ minValue: minTemp, maxValue: maxTemp })
+        // HomeKit caches the last values on the accessory. When the option is
+        // switched on or off they are on the other scale, so convert them rather
+        // than let HAP clamp a cached 93 to the end of the new range.
+        const scaleChanged = (accessory.context.celsiusAsFahrenheit === true) !== display.enabled;
+        accessory.context.celsiusAsFahrenheit = display.enabled;
+        const setPropsOnScale = (characteristic, props) => {
+            const cached = characteristic.value;
+            characteristic.setProps(props);
+            if (scaleChanged && typeof cached === 'number') {
+                const value = rescaleCached(cached, display.enabled);
+                characteristic.updateValue(Math.min(Math.max(value, props.minValue), props.maxValue));
+            }
+            return characteristic;
+        };
+
+        setPropsOnScale(service.getCharacteristic(Characteristic.TargetTemperature), display.targetProps(minTemp, maxTemp))
             .onGet(async () => {
                 const { targetC } = await readState();
                 if (targetC === null) {
                     log.info(`Kettle target temp unavailable, is the kettle off its base or unreachable?`);
                     throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
                 }
-                return targetEcho.resolve(targetC);
+                return display.toHomeKit(targetEcho.resolve(targetC));
             })
-            .onSet(async (value) => {
+            .onSet(async (homeKitValue) => {
+                const value = display.fromHomeKit(homeKitValue);
                 try {
                     const targetF = Math.round(client.cToF(value));
+                    // With the option off, both values are the same.
+                    if (display.enabled) {
+                        log.debug(`${config.name || 'Kettle'}: TargetTemperature set from HomeKit ${homeKitValue}, `
+                            + `writing ${value} °C (${targetF} °F).`);
+                    }
                     await Promise.all([
                         client.commandAsync(`setsetting settempr ${targetF}`),
                         client.commandAsync(`setstate S_Heat`),
@@ -223,8 +256,7 @@ class StaggEKGProWifiHandler {
                 }
             });
 
-        service.getCharacteristic(Characteristic.CurrentTemperature)
-            .setProps({ minValue: 0, maxValue: 100 })
+        setPropsOnScale(service.getCharacteristic(Characteristic.CurrentTemperature), display.currentProps())
             .onGet(async () => {
                 if (lastTempC === null) {
                     const { tempC } = await readState();
@@ -235,7 +267,7 @@ class StaggEKGProWifiHandler {
                     }
                     lastTempC = tempC;
                 }
-                return lastTempC;
+                return display.toHomeKit(lastTempC);
             });
 
         // Periodic polling with configurable intervals for heating vs idle
@@ -246,7 +278,7 @@ class StaggEKGProWifiHandler {
             if (tempC !== null) lastTempC = tempC;
             let temperatureUpdated = false;
             if (tempC !== null && (isHeating === 1 || idleTemperatureDue)) {
-                publish('CurrentTemperature', Characteristic.CurrentTemperature, tempC);
+                publish('CurrentTemperature', Characteristic.CurrentTemperature, display.toHomeKit(tempC));
                 temperatureUpdated = true;
             }
             if (isHeating !== null && isHeating !== publishedHeatingState) {
@@ -273,9 +305,14 @@ class StaggEKGProWifiHandler {
         const { heating, idle } = getPollIntervals(config);
         log.info(`${config.name || 'Kettle'}: homebridge-stagg-ekg-pro v${version}, reading /temp every `
             + `${heating}ms while heating or holding temperature and every ${idle}ms otherwise.`);
+        if (display.enabled) {
+            log.info(`${config.name || 'Kettle'}: showing °C numbers as °F in HomeKit, target range ${minTemp} to ${maxTemp}.`);
+        }
 
+        // Apple Home follows the iPhone's unit, but Eve and other apps follow this
+        // characteristic, so report °F to label the mapped numbers consistently.
         service.getCharacteristic(Characteristic.TemperatureDisplayUnits)
-            .onGet(async () => 0)
+            .onGet(async () => (display.enabled ? 1 : 0))
             .onSet(async () => {});
     }
 }

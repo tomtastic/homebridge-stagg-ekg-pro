@@ -49,11 +49,13 @@ const Characteristic = {
 class FakeHandler {
   constructor() {
     this.props = null
+    this.value = null
     this.getHandler = null
     this.setHandler = null
   }
 
   setProps(props) { this.props = props; return this }
+  updateValue(value) { this.value = value; return this }
   onGet(fn) { this.getHandler = fn; return this }
   onSet(fn) { this.setHandler = fn; return this }
 }
@@ -224,6 +226,16 @@ async function startKettle(kettleOverrides = {}, options = {}) {
       ...kettleOverrides,
     }],
   }, api)
+  if (options.cached) {
+    // An accessory Homebridge restored from its cache, with the values HomeKit last saw.
+    const cachedAccessory = new api.platformAccessory('Kettle', 'uuid-Kettle')
+    cachedAccessory.context = { ...options.cached.context }
+    const cachedThermostat = cachedAccessory.addService(Service.Thermostat)
+    for (const [name, value] of Object.entries(options.cached.values || {})) {
+      cachedThermostat.handler(name).value = value
+    }
+    platform.configureAccessory(cachedAccessory)
+  }
   api.emit('didFinishLaunching')
   await flush()
 
@@ -463,6 +475,185 @@ test('an unreachable kettle is retried and reported once per streak', async () =
     await timers.firePending()
     await timers.firePending()
     assert.equal(timers.pendingDelay(), 900000, 'an unreachable kettle must stop polling fast')
+  } finally {
+    restoreGlobals()
+  }
+})
+
+const toHomeKit = (celsius) => (celsius - 32) * 5 / 9
+
+test('celsiusAsFahrenheit maps the slider range to the configured °C limits', async () => {
+  try {
+    const { thermostat, logs } = await startKettle({ celsiusAsFahrenheit: true })
+    const props = thermostat.handler('TargetTemperature').props
+
+    assert.ok(Math.abs(props.minValue - toHomeKit(40)) < 1e-9)
+    assert.ok(Math.abs(props.maxValue - (toHomeKit(100) + 0.1)) < 1e-9)
+    // iOS rejects a bridge advertising a 5/9 °C step as out of compliance.
+    assert.equal(props.minStep, 0.1)
+    assert.ok(thermostat.handler('CurrentTemperature').props.minValue <= toHomeKit(0))
+    assert.ok(logs.info.some((line) => line.includes('°C numbers as °F')))
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('celsiusAsFahrenheit publishes and reads temperatures on the mapped scale', async () => {
+  try {
+    const { thermostat } = await startKettle({ celsiusAsFahrenheit: true }, { tempPayload: KETTLE_HEATING })
+
+    assert.deepStrictEqual(published(thermostat)[0], ['CurrentTemperature', toHomeKit(71.5)])
+    assert.equal(await thermostat.handler('CurrentTemperature').getHandler(), toHomeKit(71.5))
+    assert.equal(await thermostat.handler('TargetTemperature').getHandler(), toHomeKit(91.11))
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('celsiusAsFahrenheit: setting 93 in a °F Home app heats the kettle to 93 °C', async () => {
+  try {
+    const { requests, thermostat } = await startKettle({ celsiusAsFahrenheit: true }, { tempPayload: KETTLE_TARGET_199F })
+
+    await thermostat.handler('TargetTemperature').setHandler(toHomeKit(93))
+    await flush()
+
+    assert.ok(requests.some((url) => url.includes('cmd=setsetting+settempr+199')),
+      `expected the 93 °C setpoint write, got: ${JSON.stringify(requests)}`)
+    assert.equal(await thermostat.handler('TargetTemperature').getHandler(), toHomeKit(93))
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('TemperatureDisplayUnits reports °F only when celsiusAsFahrenheit is on', async () => {
+  try {
+    const { thermostat } = await startKettle()
+    assert.equal(await thermostat.handler('TemperatureDisplayUnits').getHandler(), 0)
+  } finally {
+    restoreGlobals()
+  }
+  try {
+    const { thermostat } = await startKettle({ celsiusAsFahrenheit: true })
+    assert.equal(await thermostat.handler('TemperatureDisplayUnits').getHandler(), 1)
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('a minTemp above maxTemp falls back to 40 to 100 with a warning', async () => {
+  try {
+    const { thermostat, logs } = await startKettle({ minTemp: 95, maxTemp: 60 })
+    const props = thermostat.handler('TargetTemperature').props
+    assert.equal(props.minValue, 40)
+    assert.equal(props.maxValue, 100)
+    assert.ok(logs.warn.some((line) => line.includes('minTemp (95) is above maxTemp (60)')),
+      `expected a range warning, got: ${JSON.stringify(logs.warn)}`)
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('celsiusAsFahrenheit anchors a fractional minTemp on the next whole °C', async () => {
+  try {
+    const { thermostat, logs } = await startKettle({ celsiusAsFahrenheit: true, minTemp: 42.5 })
+    const props = thermostat.handler('TargetTemperature').props
+    assert.ok(Math.abs(props.minValue - toHomeKit(43)) < 1e-9)
+    assert.ok(logs.info.some((line) => line.includes('target range 43 to 100')))
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('equal minTemp and maxTemp still pin the target to one temperature', async () => {
+  try {
+    const { thermostat, logs } = await startKettle({ minTemp: 93, maxTemp: 93 })
+    const props = thermostat.handler('TargetTemperature').props
+    assert.equal(props.minValue, 93)
+    assert.equal(props.maxValue, 93)
+    assert.deepStrictEqual(logs.warn, [])
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('celsiusAsFahrenheit raises minTemp to 32 so the mapped target is never negative', async () => {
+  try {
+    const { thermostat, logs } = await startKettle({ celsiusAsFahrenheit: true, minTemp: 0 })
+    const props = thermostat.handler('TargetTemperature').props
+    assert.ok(Math.abs(props.minValue) < 1e-9, `expected a 0 °C floor, got ${props.minValue}`)
+    assert.ok(logs.info.some((line) => line.includes('target range 32 to 100')))
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('celsiusAsFahrenheit warns with the rounded limits when no range is left', async () => {
+  try {
+    const { thermostat, logs } = await startKettle({ celsiusAsFahrenheit: true, minTemp: 40.5, maxTemp: 40.9 })
+    assert.ok(Math.abs(thermostat.handler('TargetTemperature').props.minValue - toHomeKit(40)) < 1e-9)
+    assert.ok(logs.warn.some((line) => line.includes('become 41 and 40 after rounding')),
+      `expected the rounded limits in the warning, got: ${JSON.stringify(logs.warn)}`)
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('turning celsiusAsFahrenheit on converts the cached HomeKit values', async () => {
+  try {
+    const { accessory, thermostat } = await startKettle({ celsiusAsFahrenheit: true }, {
+      cached: { context: {}, values: { TargetTemperature: 93, CurrentTemperature: 71.5 } },
+    })
+    assert.ok(Math.abs(thermostat.handler('TargetTemperature').value - toHomeKit(93)) < 1e-9)
+    assert.ok(Math.abs(thermostat.handler('CurrentTemperature').value - toHomeKit(71.5)) < 1e-9)
+    assert.equal(accessory.context.celsiusAsFahrenheit, true)
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('turning celsiusAsFahrenheit off converts the cached HomeKit values back', async () => {
+  try {
+    const { accessory, thermostat } = await startKettle({}, {
+      cached: { context: { celsiusAsFahrenheit: true }, values: { TargetTemperature: toHomeKit(93), CurrentTemperature: toHomeKit(71.5) } },
+    })
+    assert.ok(Math.abs(thermostat.handler('TargetTemperature').value - 93) < 1e-9)
+    assert.ok(Math.abs(thermostat.handler('CurrentTemperature').value - 71.5) < 1e-9)
+    assert.equal(accessory.context.celsiusAsFahrenheit, false)
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('cached HomeKit values are left alone when the scale has not changed', async () => {
+  try {
+    const { thermostat } = await startKettle({ celsiusAsFahrenheit: true }, {
+      cached: { context: { celsiusAsFahrenheit: true }, values: { TargetTemperature: toHomeKit(93) } },
+    })
+    assert.equal(thermostat.handler('TargetTemperature').value, toHomeKit(93))
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('a setpoint write logs the raw HomeKit value and what the kettle is sent', async () => {
+  try {
+    const { thermostat, logs } = await startKettle({ celsiusAsFahrenheit: true }, { tempPayload: KETTLE_TARGET_199F })
+    await thermostat.handler('TargetTemperature').setHandler(toHomeKit(45))
+    await flush()
+    assert.ok(logs.debug.some((line) => line.includes('TargetTemperature set from HomeKit 7.22') && line.includes('writing 45 °C (113 °F)')),
+      `expected the setpoint debug line, got: ${JSON.stringify(logs.debug)}`)
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('a setpoint write is not logged when celsiusAsFahrenheit is off', async () => {
+  try {
+    const { thermostat, logs } = await startKettle({}, { tempPayload: KETTLE_TARGET_199F })
+    await thermostat.handler('TargetTemperature').setHandler(45)
+    await flush()
+    assert.ok(!logs.debug.some((line) => line.includes('TargetTemperature set from HomeKit')),
+      `expected no setpoint debug line, got: ${JSON.stringify(logs.debug)}`)
   } finally {
     restoreGlobals()
   }
